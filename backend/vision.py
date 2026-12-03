@@ -34,14 +34,22 @@ class SingleFoodResponse(BaseModel):
 
 
 class PlateItem(BaseModel):
-    name: str = Field(description="Standard food name, e.g., 'Whole wheat roti', 'Dal', 'White rice, cooked'")
-    estimated_grams: float = Field(description="Estimated serving weight in grams on the plate")
+    name: str = Field(
+        description="Standard food name, e.g., 'Whole wheat roti', 'Dal', 'White rice, cooked'"
+    )
+    estimated_grams: float = Field(
+        description="Estimated serving weight in grams on the plate"
+    )
     confidence: float = Field(description="Confidence score between 0.0 and 1.0")
 
 
 class PlateScanResponse(BaseModel):
-    plate_summary: str = Field(description="Short title of the meal, e.g., 'Indian Veg Thali'")
-    items: list[PlateItem] = Field(description="All distinct food items visible on the plate (up to 8)")
+    plate_summary: str = Field(
+        description="Short title of the meal, e.g., 'Indian Veg Thali'"
+    )
+    items: list[PlateItem] = Field(
+        description="All distinct food items visible on the plate (up to 8)"
+    )
 
 
 def _get_genai_client():
@@ -72,12 +80,11 @@ def _candidate_models() -> list[str]:
             preferred,
             "gemini-3.5-flash-lite",
             "gemini-3.8-flash",
-            "gemini-3.5-flash-lite",
             "gemini-4-hydrogen",
         ]
         if m
     ]
-    return models
+    return list(dict.fromkeys(models))
 
 
 def _predict_with_gemini_fast(image_bytes: bytes) -> tuple[list[dict[str, Any]], str]:
@@ -93,7 +100,8 @@ def _predict_with_gemini_fast(image_bytes: bytes) -> tuple[list[dict[str, Any]],
     )
 
     last_err: Exception | None = None
-    for idx, model_name in enumerate(_candidate_models()):
+    candidates = _candidate_models()
+    for idx, model_name in enumerate(candidates):
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -107,7 +115,10 @@ def _predict_with_gemini_fast(image_bytes: bytes) -> tuple[list[dict[str, Any]],
             )
             parsed = SingleFoodResponse.model_validate_json(response.text or "{}")
             cleaned = [
-                {"name": p.name.strip(), "confidence": round(max(0.0, min(1.0, p.confidence)), 4)}
+                {
+                    "name": p.name.strip(),
+                    "confidence": round(max(0.0, min(1.0, p.confidence)), 4),
+                }
                 for p in parsed.predictions[:3]
                 if p.name.strip()
             ]
@@ -115,7 +126,8 @@ def _predict_with_gemini_fast(image_bytes: bytes) -> tuple[list[dict[str, Any]],
                 return cleaned, model_name
         except Exception as exc:
             last_err = exc
-            if idx < 2:
+            print(f"GEMINI_VISION_MODEL_ERROR [{model_name}]: {exc!r}", flush=True)
+            if idx < len(candidates) - 1:
                 time.sleep(0.4)
             continue
 
@@ -141,7 +153,8 @@ def identify_plate_items(image_bytes: bytes) -> dict[str, Any]:
     )
 
     last_err: Exception | None = None
-    for idx, model_name in enumerate(_candidate_models()):
+    candidates = _candidate_models()
+    for idx, model_name in enumerate(candidates):
         try:
             response = client.models.generate_content(
                 model=model_name,
@@ -171,12 +184,13 @@ def identify_plate_items(image_bytes: bytes) -> dict[str, Any]:
                 }
         except Exception as exc:
             last_err = exc
-            if idx < 2:
+            print(f"GEMINI_PLATE_MODEL_ERROR [{model_name}]: {exc!r}", flush=True)
+            if idx < len(candidates) - 1:
                 time.sleep(0.6)
             continue
 
     raise RuntimeError(
-        "The Vision AI server is temporarily busy (503). Please click 'Scan Full Thali / Plate' again in a moment."
+        f"The Vision AI server is temporarily busy ({last_err}). Please click 'Scan Full Thali / Plate' again in a moment."
     )
 
 
@@ -189,7 +203,9 @@ def _heuristic_offline_fallback(image_bytes: bytes, filename: str | None) -> lis
     tokens = set(re.findall(r"[a-z]+", fname))
     matched: list[dict[str, Any]] = []
     for item in SEED_FOODS:
-        hay_tokens = set(re.findall(r"[a-z]+", f"{item['name']} {item.get('aliases', '')}".lower()))
+        hay_tokens = set(
+            re.findall(r"[a-z]+", f"{item['name']} {item.get('aliases', '')}".lower())
+        )
         if tokens.intersection(hay_tokens) - {"jpg", "jpeg", "png", "webp", "image", "food", "img"}:
             matched.append({"name": item["name"], "confidence": 0.78})
         if len(matched) >= 3:
@@ -218,6 +234,7 @@ def identify_food_image(
             "note": f"Fast scan via {used_model}.",
         }
     except Exception as exc:
+        print(f"GEMINI_VISION_FAILED: {exc!r}", flush=True)
         preds = _heuristic_offline_fallback(image_bytes, filename)
         return {
             "provider": "offline_fallback",
