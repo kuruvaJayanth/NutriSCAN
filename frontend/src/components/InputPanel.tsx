@@ -51,6 +51,7 @@ interface SlotState {
   identifyError: string | null;
   provider: string | null;
   predictions: VisionPrediction[];
+  scanToken?: number;
 }
 
 const DEMO_CHIPS: { label: string; query: string; isGuardrail?: boolean }[] = [
@@ -95,6 +96,7 @@ function createSlot(
     identifyError: null,
     provider: null,
     predictions: [],
+    scanToken: 0,
   };
 }
 
@@ -226,17 +228,25 @@ export function InputPanel({
   };
 
   const handleIdentifyFile = async (index: number, file: File) => {
+    const token = Date.now() + Math.random();
     const previewUrl = URL.createObjectURL(file);
-    updateSlotAt(index, (prev) => ({
-      ...prev,
-      mode: "image",
-      previewUrl,
-      fileName: file.name,
-      identifying: true,
-      identifyError: null,
-      predictions: [],
-      provider: null,
-    }));
+
+    updateSlotAt(index, (prev) => {
+      if (prev.previewUrl && prev.previewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(prev.previewUrl);
+      }
+      return {
+        ...prev,
+        mode: "image",
+        previewUrl,
+        fileName: file.name,
+        identifying: true,
+        identifyError: null,
+        predictions: [],
+        provider: null,
+        scanToken: token,
+      };
+    });
 
     try {
       const formData = new FormData();
@@ -254,47 +264,61 @@ export function InputPanel({
 
       // If the image is a Thali/Platter, automatically switch to multi-item plate scan!
       if (/thali|platter|combo meal|buffet/i.test(topPrediction)) {
-        updateSlotAt(index, (prev) => ({ ...prev, identifying: false }));
+        updateSlotAt(index, (prev) =>
+          prev.scanToken === token ? { ...prev, identifying: false } : prev
+        );
         await handleScanFullPlate(file);
         return;
       }
 
-      const nextSlots = slots.map((s, idx) =>
-        idx === index
-          ? {
-              ...s,
-              mode: "image" as const,
-              previewUrl,
-              fileName: file.name,
-              identifying: false,
-              provider: data.provider,
-              predictions: data.predictions,
-              textName: topPrediction,
-            }
-          : s
-      );
-      setSlots(nextSlots);
+      let latestSlotsSnapshot: SlotState[] = [];
+      setSlots((prev) => {
+        const updated = prev.map((s, idx) =>
+          idx === index && s.scanToken === token
+            ? {
+                ...s,
+                mode: "image" as const,
+                previewUrl,
+                fileName: file.name,
+                identifying: false,
+                provider: data.provider,
+                predictions: data.predictions,
+                textName: topPrediction || s.textName,
+              }
+            : s
+        );
+        latestSlotsSnapshot = updated;
+        return updated;
+      });
 
-      if (autoCompareImage && topPrediction) {
-        await runSlotComparison(nextSlots);
+      if (autoCompareImage && topPrediction && latestSlotsSnapshot.length > 0) {
+        await runSlotComparison(latestSlotsSnapshot);
       }
     } catch (err) {
-      updateSlotAt(index, (prev) => ({
-        ...prev,
-        identifying: false,
-        identifyError:
-          err instanceof Error ? err.message : "Image identification error.",
-      }));
+      updateSlotAt(index, (prev) =>
+        prev.scanToken === token
+          ? {
+              ...prev,
+              identifying: false,
+              identifyError:
+                err instanceof Error ? err.message : "Image identification error.",
+            }
+          : prev
+      );
     }
   };
 
   const handleSelectPrediction = async (index: number, predName: string) => {
-    const nextSlots = slots.map((s, idx) =>
-      idx === index ? { ...s, textName: predName } : s
-    );
-    setSlots(nextSlots);
-    if (autoCompareImage) {
-      await runSlotComparison(nextSlots);
+    let latestSlotsSnapshot: SlotState[] = [];
+    setSlots((prev) => {
+      const updated = prev.map((s, idx) =>
+        idx === index ? { ...s, textName: predName } : s
+      );
+      latestSlotsSnapshot = updated;
+      return updated;
+    });
+    if (autoCompareImage && latestSlotsSnapshot.length > 0) {
+      await runSlotComparison(latestSlotsSnapshot);
     }
   };
 
@@ -316,14 +340,20 @@ export function InputPanel({
   };
 
   const clearSlotImage = (index: number) => {
-    updateSlotAt(index, (prev) => ({
-      ...prev,
-      previewUrl: null,
-      fileName: null,
-      predictions: [],
-      provider: null,
-      identifyError: null,
-    }));
+    updateSlotAt(index, (prev) => {
+      if (prev.previewUrl && prev.previewUrl.startsWith("blob:")) {
+        URL.revokeObjectURL(prev.previewUrl);
+      }
+      return {
+        ...prev,
+        previewUrl: null,
+        fileName: null,
+        predictions: [],
+        provider: null,
+        identifyError: null,
+        scanToken: (prev.scanToken || 0) + 1,
+      };
+    });
   };
 
   const handleMixedSubmit = async (e: React.FormEvent) => {
