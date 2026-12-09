@@ -5,6 +5,8 @@ from __future__ import annotations
 import json
 import os
 import threading
+import urllib.error
+import urllib.request
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, AsyncIterator, Literal
@@ -181,7 +183,6 @@ def _preserve_user_food_label(rec: dict[str, Any], requested_label: str) -> dict
     db_name = str(rec.get("name", "")).strip()
     if db_name and db_name.lower() != clean_req.lower():
         rec["matched_db_name"] = db_name
-        # Title-case cleanly while preserving user's phrasing
         display_name = clean_req[0].upper() + clean_req[1:] if len(clean_req) > 1 else clean_req.upper()
         rec["name"] = display_name
     return rec
@@ -201,6 +202,70 @@ def _resolve_with_usda_fallback(store: Any, food_query: str, state_pref: str | N
             rec = store.resolve_food(food_query, preferred_state=state_pref)
             return _preserve_user_food_label(rec, food_query)
         raise original_exc
+
+
+def _is_gemini_location_blocked(err: Exception | str) -> bool:
+    msg = str(err)
+    return "FAILED_PRECONDITION" in msg or "User location is not supported" in msg
+
+
+def _call_groq_agent(
+    system_prompt: str,
+    context_blob: str,
+    history: list[AgentMessage],
+    user_message: str,
+) -> tuple[str, str]:
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if not groq_key:
+        raise RuntimeError("GROQ_API_KEY is not configured.")
+
+    groq_model = (
+        os.getenv("GROQ_AGENT_MODEL")
+        or os.getenv("GROQ_MODEL")
+        or "openai/gpt-oss-120b"
+    ).strip()
+
+    groq_messages: list[dict[str, str]] = [
+        {"role": "system", "content": system_prompt},
+        {"role": "system", "content": f"GROUNDING CONTEXT:\n{context_blob}"},
+    ]
+    for turn in history[-6:]:
+        role = "assistant" if turn.role == "assistant" else "user"
+        groq_messages.append({"role": role, "content": turn.content})
+    groq_messages.append({"role": "user", "content": user_message})
+
+    payload = {
+        "model": groq_model,
+        "temperature": 0.3,
+        "max_tokens": 700,
+        "messages": groq_messages,
+    }
+    req_obj = urllib.request.Request(
+        "https://api.groq.com/openai/v1/chat/completions",
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": f"Bearer {groq_key}",
+            "Content-Type": "application/json",
+            "User-Agent": "NutriSCAN/1.0",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req_obj, timeout=20) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        detail = exc.read().decode("utf-8", errors="replace")
+        raise RuntimeError(f"Groq HTTP {exc.code}: {detail}") from exc
+
+    reply_text = (
+        body.get("choices", [{}])[0]
+        .get("message", {})
+        .get("content", "")
+        .strip()
+    )
+    if not reply_text:
+        raise RuntimeError("Groq Agent returned an empty response.")
+    return reply_text, f"groq:{groq_model}"
 
 
 @app.get("/api/health")
@@ -571,15 +636,6 @@ def nutrition_agent_chat(req: AgentChatRequest) -> dict[str, Any]:
     except Exception:
         matched_records = []
 
-    from google import genai
-    from google.genai import types
-
-    api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
-    if not api_key:
-        raise HTTPException(status_code=500, detail="GEMINI_API_KEY is not configured.")
-
-    client = genai.Client(api_key=api_key)
-
     system_prompt = (
         "You are NutriSCAN AI Assistant, a knowledgeable, friendly nutrition & food-comparison agent. "
         "Answer the user's questions clearly in structured, easy-to-read text (short paragraphs or bullet points). "
@@ -602,29 +658,65 @@ def nutrition_agent_chat(req: AgentChatRequest) -> dict[str, Any]:
         prefix = "User" if turn.role == "user" else "Assistant"
         conversation_lines.append(f"{prefix}: {turn.content}")
     conversation_lines.append(f"User: {req.message}")
+    full_prompt = "\n".join(conversation_lines)
 
+    sources_used = [m["name"] for m in matched_records if m.get("name")]
     last_err: Exception | None = None
-    for model_name in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"]:
+    location_blocked = False
+
+    gemini_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GOOGLE_API_KEY") or "").strip()
+    if gemini_key:
+        from google import genai
+        from google.genai import types
+
+        client = genai.Client(api_key=gemini_key, http_options={"timeout": 15000})
+        for model_name in ["gemini-3.5-flash-lite", "gemini-3.8-flash", "gemini-4-hydrogen"]:
+            try:
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=full_prompt,
+                    config=types.GenerateContentConfig(
+                        system_instruction=system_prompt,
+                        temperature=0.3,
+                        max_output_tokens=600,
+                    ),
+                )
+                reply_text = (resp.text or "").strip()
+                if reply_text:
+                    return {
+                        "reply": reply_text,
+                        "guardrail_triggered": False,
+                        "model": model_name,
+                        "sources_used": sources_used,
+                    }
+            except Exception as exc:
+                last_err = exc
+                print(f"GEMINI_AGENT_ERROR [{model_name}]: {exc!r}", flush=True)
+                if _is_gemini_location_blocked(exc):
+                    location_blocked = True
+                    break
+                continue
+
+    groq_key = (os.getenv("GROQ_API_KEY") or "").strip()
+    if groq_key and (location_blocked or not gemini_key or last_err is not None):
         try:
-            resp = client.models.generate_content(
-                model=model_name,
-                contents="\n".join(conversation_lines),
-                config=types.GenerateContentConfig(
-                    system_instruction=system_prompt,
-                    temperature=0.3,
-                    max_output_tokens=600,
-                ),
+            reply_text, groq_model_label = _call_groq_agent(
+                system_prompt=system_prompt,
+                context_blob=context_blob,
+                history=req.history,
+                user_message=req.message,
             )
-            reply_text = (resp.text or "").strip()
-            if reply_text:
-                return {
-                    "reply": reply_text,
-                    "guardrail_triggered": False,
-                    "model": model_name,
-                    "sources_used": [m["name"] for m in matched_records if m.get("name")],
-                }
+            return {
+                "reply": reply_text,
+                "guardrail_triggered": False,
+                "model": groq_model_label,
+                "sources_used": sources_used,
+            }
         except Exception as exc:
             last_err = exc
-            continue
+            print(f"GROQ_AGENT_ERROR: {exc!r}", flush=True)
+
+    if not gemini_key and not groq_key:
+        raise HTTPException(status_code=500, detail="Neither GEMINI_API_KEY nor GROQ_API_KEY is configured.")
 
     raise HTTPException(status_code=502, detail=f"AI Agent unavailable: {last_err}")
